@@ -1,0 +1,11 @@
+What each setting allows:
+
+• Promiscuous mode: other VMs on that port group, on the same host, can sniff its traffic.
+• Forged transmits: VMs can send frames with spoofed source MACs.
+• MAC address changes: a VM can take over another device's MAC and hijack its inbound traffic.
+
+Why Cisco needs it: ND's Layer 2 persistent IPs on ESX need promiscuous mode on the management and data port groups.  (huggingface)
+
+How to limit the risk:
+
+• Turn these on only on port groups used just by ND. Keep every other port group at Reject.
