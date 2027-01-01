@@ -1496,6 +1496,7 @@ def render_fragment(R, args):
               '<div class="lg">%s</div>%s</div>' % (
                   span_step(R.timeline["step"]), "" if R.naive else ", times in " + e(args.zone_label),
                   "".join('<span><i style="background:var(--c%d)"></i>%s</span>' % (i + 1, e(s)) for i, s in enumerate(SERIES)), svg))
+    w("<!--DETAILS-->")
     if not R.findings:
         w('<div class="c"><h2>Findings</h2><p>No errors or failed connections in this window.</p></div>')
     for i, f in enumerate(R.findings, 1):

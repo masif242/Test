@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 r"""
-avi_pcap_web.py  (v4, for avi_pcap_analyzer.py, avi_vslog_analyzer.py v2
-and avi_techsupport_analyzer.py v1)
+avi_pcap_web.py  (v4.1, for avi_pcap_analyzer.py v8, avi_vslog_analyzer.py v2 and
+avi_techsupport_analyzer.py v1)
 
-Meghdoot: one browser page for the packet capture analyzer (avi_pcap_analyzer.py)
-and the log analyzer (avi_vslog_analyzer.py for exported VS logs,
-avi_techsupport_analyzer.py for tech support bundles). Runs on the Linux server next to
-them; team members open https://<server>:8443 in a browser, enter the team
-password, upload captures or exported VS logs and read the report. Nothing to
-install on the desktops, and the uploads never leave this server.
+Browser front end for the packet capture analyzer and the log analyzers. Runs on
+the Linux server next to them, or locked inside meghdoot.enc; team members open https://<server>:8443 in a browser, enter the team
+password, upload captures or logs and read the report. Nothing to install on the
+desktops, and the uploads never leave this server.
 
 WHAT THE PAGE DOES
   - Analyse captures: upload one or more captures, optionally give source IP(s),
@@ -19,9 +17,9 @@ WHAT THE PAGE DOES
   - Log Analyzer, with four upload options, alone or together:
       VS export logs     which response codes, whether the server or Avi sent them,
                          limited to which server, context path or client, since when
-      VS tech support    \\
-      SE tech support     > crashes, heartbeats, SE and VS down, servers failing the
-      Debug logs         /  health monitor and why, in the order it happened
+      VS Tech support, SE Tech support, Debug logs
+                         crashes, heartbeats, SE and VS down, servers failing the
+                         health monitor and why, in the order it happened
     Uploaded together, all of them are put on one timeline. Logs run in their own
     lines, so a small VS export does not wait behind a capture or a large bundle.
   - The server runs avi_pcap_analyzer.py on the captures (one analysis at a time by
@@ -48,15 +46,14 @@ PRIVACY AND SAFETY
     refused and deleted at once.
   - Logs and bundles are deleted as soon as they are analysed. Headers, cookies and
     URL query strings are never shown; passwords, tokens and keys are masked.
-  - Uploads: only .pcap .pcapng .cap .gz .tgz .tar (captures) and .csv .json
-    .ndjson .log .txt .gz .zip (VS export logs); bundles of any name. At most 2 GB per analysis
+  - Uploads: only .pcap .pcapng .cap .gz .tgz .tar, at most 2 GB per analysis
     (--max-upload-mb), refused if the disk would drop below 2 GB free.
   - Runs as a normal user (refuses root). No JavaScript in the pages.
   - Python 3.6+ standard library only. No pip install.
 
 SET UP (on the Linux server, as your normal user)
-  1. Put avi_pcap_web.py, avi_pcap_analyzer.py, avi_vslog_analyzer.py and
-     avi_techsupport_analyzer.py in the same folder.
+  1. Put avi_pcap_web.py in the same folder as avi_pcap_analyzer.py,
+     avi_vslog_analyzer.py and avi_techsupport_analyzer.py.
   2. Set the team password (asked twice, at least 10 characters):
          python3 avi_pcap_web.py --set-password
   3. Start it:
@@ -126,7 +123,21 @@ import time
 import urllib.parse
 import zipfile
 
-VERSION = "v4"
+VERSION = "v4.1"
+# shown at the top of every page: (heading, sentence)
+NOTICE = ("Meghdoot internal use only", "Do not share this report with the application team.")
+ANALYZER_SOURCE = globals().get("ANALYZER_SOURCE")      # set by meghdoot.py: the analyzer, in memory only
+# starts the analyzer from the text it is given on stdin, so that no readable copy is written to disk
+BOOT = ("import sys,resource,ctypes;resource.setrlimit(resource.RLIMIT_CORE,(0,0));"
+        "ctypes.CDLL(None).prctl(4,0,0,0,0);s=sys.stdin.buffer.read();sys.argv[0]='avi_pcap_analyzer.py';"
+        "exec(compile(s,'avi_pcap_analyzer.py','exec'),{'__name__':'__main__'})")
+LOG_SOURCES = globals().get("LOG_SOURCES") or {}         # the same for the two log analyzers: {"vslog": ..., "techsupport": ...}
+LOG_BOOT = ("import sys,json,types,resource,ctypes;resource.setrlimit(resource.RLIMIT_CORE,(0,0));"
+            "ctypes.CDLL(None).prctl(4,0,0,0,0);d=json.loads(sys.stdin.buffer.read().decode('utf-8'));"
+            "m=types.ModuleType('avi_vslog_analyzer');m.__file__='avi_vslog_analyzer.py';sys.modules['avi_vslog_analyzer']=m;"
+            "w=sys.argv.pop(1);n={'vslog':'avi_vslog_analyzer.py','techsupport':'avi_techsupport_analyzer.py'}[w];sys.argv[0]=n;"
+            "w=='vslog' or exec(compile(d['vslog'],'avi_vslog_analyzer.py','exec'),m.__dict__);"
+            "exec(compile(d[w],n,'exec'),{'__name__':'__main__','__file__':n})")
 PBKDF2_ROUNDS = 200000
 SESSION_HOURS = 12
 OWNER_DAYS = 30
@@ -150,8 +161,8 @@ JOB_ID = re.compile(r"^[A-Za-z0-9_-]{20,40}$")
 FILE_NAME = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
 
 CFG = {}                 # settings from the command line
-STATE = {"lock": threading.Lock(), "jobs": {}, "sessions": {}, "fails": {}, "queue": queue.Queue(), "logqueue": queue.Queue(),
-         "bundlequeue": queue.Queue(),
+STATE = {"lock": threading.Lock(), "jobs": {}, "sessions": {}, "fails": {}, "queue": queue.Queue(),
+         "logqueue": queue.Queue(), "bundlequeue": queue.Queue(),
          "pw": None, "pw_mtime": None}
 
 
@@ -327,7 +338,7 @@ def set_password():
     if not sys.stdin.isatty():
         sys.exit("Run --set-password in a terminal: it asks for the password. Never pipe it or put it on the "
                  "command line.")
-    print("Set the team password for the Meghdoot web page (at least 10 characters).")
+    print("Set the team password for the capture analyzer web page (at least 10 characters).")
     try:
         a = read_new_password()
     except (EOFError, KeyboardInterrupt):
@@ -425,19 +436,31 @@ def log_commands(job, d, rep):
     nice = [shutil.which("nice"), "-n", "10"] if shutil.which("nice") else []
     path = lambda f: os.path.join(d, "uploads", f["stored"])
     times = [opt + p[k] for k, opt in (("from", "--from="), ("to", "--to=")) if p.get(k)]
+    def start(which):
+        if LOG_SOURCES:
+            return nice + [sys.executable, "-I", "-c", LOG_BOOT, which]
+        return nice + [sys.executable, CFG["log_analyzer" if which == "vslog" else "bundle_analyzer"]]
     out = []
     logs = [path(f) for f in job["files"] if f["role"] == "logs"]
     if logs:
-        cmd = nice + [sys.executable, CFG["log_analyzer"], "--out", rep, "--tz=" + p["tz"], "--window=" + p["window"]] + times
+        cmd = start("vslog") + ["--out", rep, "--tz=" + p["tz"], "--window=" + p["window"]] + times
         out.append(cmd + [opt + p[k] for k, opt in (("src", "--client="), ("dst", "--server="), ("path", "--path="), ("code", "--code="))
                           if p.get(k)] + logs)
     bundles = [BUNDLES[f["role"]] + path(f) for f in job["files"] if f["role"] in BUNDLES]
     if bundles:
-        cmd = nice + [sys.executable, CFG["bundle_analyzer"], "--out", rep, "--tz=" + p["tz"]] + times + bundles
+        cmd = start("techsupport") + ["--out", rep, "--tz=" + p["tz"]] + times + bundles
         if p.get("object"):
             cmd.append("--name=" + p["object"])
         out.append(cmd + (["--vslogs", os.path.join(rep, "summary.json")] if logs else []))
     return out
+
+
+def log_tools_missing(names=("vslog", "techsupport")):
+    """File names of the log analyzers that are neither locked in meghdoot.enc nor next to this file."""
+    where = {"vslog": "log_analyzer", "techsupport": "bundle_analyzer"}
+    if LOG_SOURCES:
+        return []
+    return [os.path.basename(CFG[where[n]]) for n in names if ANALYZER_SOURCE or not os.path.isfile(CFG[where[n]])]
 
 
 def worker(source="queue"):
@@ -451,7 +474,8 @@ def worker(source="queue"):
         rep = os.path.join(d, "report")
         shutil.rmtree(rep, ignore_errors=True)
         cmd = ([shutil.which("nice"), "-n", "10"] if shutil.which("nice") else []) + \
-            [sys.executable, CFG["analyzer"], "--no-prompt", "--out", rep]
+            ([sys.executable, "-I", "-c", BOOT] if ANALYZER_SOURCE else [sys.executable, CFG["analyzer"]]) + \
+            ["--no-prompt", "--out", rep]
         p = job["params"]
         if p.get("src"):
             cmd += ["--src", p["src"]]
@@ -475,11 +499,13 @@ def worker(source="queue"):
                 cmd += ["--dest", f]
         else:
             cmd += files["captures"]
-        cmds = log_commands(job, d, rep) if job["mode"] == "vslog" else [cmd]
+        cmds, feed = [cmd], ANALYZER_SOURCE.encode("utf-8") if ANALYZER_SOURCE else None
+        if job["mode"] == "vslog":
+            cmds, feed = log_commands(job, d, rep), json.dumps(LOG_SOURCES).encode("utf-8") if LOG_SOURCES else None
         job.update({"status": "running", "started": now()})
         save_job(job)
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
-               "HOME": d, "TMPDIR": d, "PYTHONIOENCODING": "utf-8"}
+               "HOME": d, "TMPDIR": d, **({"TZ": os.environ["TZ"]} if os.environ.get("TZ") else {}), "PYTHONIOENCODING": "utf-8"}
         failed = []
         limit = CFG["job_timeout"] * (4 if queue_name(job) == "bundlequeue" else 1)
         deadline = now() + limit * 60
@@ -488,10 +514,16 @@ def worker(source="queue"):
             part = os.path.join(d, "part%d.txt" % num)
             try:
                 with open(part, "wb") as out:
-                    proc = subprocess.Popen(cmd, cwd=d, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                                            env=env, start_new_session=True)
+                    proc = subprocess.Popen(cmd, cwd=d, stdin=subprocess.PIPE if feed else subprocess.DEVNULL,
+                                            stdout=out, stderr=subprocess.STDOUT, env=env, start_new_session=True)
                     job["_proc"], job["pid"] = proc, proc.pid
                     save_job(job)
+                    if feed:
+                        try:
+                            proc.stdin.write(feed)
+                            proc.stdin.close()
+                        except OSError:
+                            pass                 # it ended already: its exit code tells
                     while proc.poll() is None:
                         if job.get("_cancel"):
                             break
@@ -534,7 +566,7 @@ def worker(source="queue"):
         if os.path.isdir(rep):
             try:
                 with zipfile.ZipFile(os.path.join(d, "report.zip"), "w", zipfile.ZIP_DEFLATED) as z:
-                    for name in sorted(os.listdir(rep)):
+                    for name in sorted(x for x in os.listdir(rep) if x != "summary.json"):
                         z.write(os.path.join(rep, name), name)
             except OSError:
                 pass
@@ -546,12 +578,12 @@ def worker(source="queue"):
 
 def wipe_after(job, d):
     """Session keys decrypt the capture: remove both as soon as the analysis is over, also when it failed."""
-    for name in os.listdir(d) if os.path.isdir(d) else []:
-        if name.startswith("pcap_analyzer_"):
-            shutil.rmtree(os.path.join(d, name), ignore_errors=True)
     if job["mode"] == "vslog":
         shutil.rmtree(os.path.join(d, "uploads"), ignore_errors=True)
         return
+    for name in os.listdir(d) if os.path.isdir(d) else []:
+        if name.startswith("pcap_analyzer_"):
+            shutil.rmtree(os.path.join(d, name), ignore_errors=True)
     keys = any(f["role"] == "keys" for f in job["files"])
     if not keys:
         try:
@@ -799,48 +831,126 @@ def read_multipart(rfile, length, boundary, on_field, open_file, state):
 
 # ------------------------------------------------------------------ pages
 CSS = """
-:root{color-scheme:light dark;--bg:#f9f9f9;--card:#fff;--text:#191919;--muted:#666;--line:#e7e7e7;--accent:#1f6feb;
---bad:#b42324;--good:#006c10;--warn:#8a5a00;--border:rgba(11,11,11,.10)}
-@media (prefers-color-scheme:dark){:root{--bg:#0b0b0b;--card:#191919;--text:#efefef;--muted:#9c9c9c;--line:#303030;
---accent:#58a6ff;--bad:#ff7b7b;--good:#53c556;--warn:#e3b341;--border:rgba(255,255,255,.10)}}
+:root{color-scheme:dark;--bg:#040a14;--panel:rgba(9,24,42,.82);--text:#d9f4ff;--muted:#8db4c8;--line:#17405c;
+--cy:#35e0ff;--bad:#ff5c6c;--good:#3dffa8;--warn:#ffc24a;--mag:#b88cff;
+--mono:Consolas,"Cascadia Mono","DejaVu Sans Mono",Menlo,monospace;
+--hud:Bahnschrift,"DIN Alternate","Segoe UI Semibold","Roboto Condensed","Segoe UI",sans-serif}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",sans-serif;
-font-size:14px;line-height:1.45}
-.wrap{max-width:1100px;margin:0 auto;padding:24px}
-header{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap}
-h1{font-size:22px;margin:0;font-weight:600} h2{font-size:17px;margin:0 0 6px;font-weight:600}
-.sub{color:var(--muted);margin:4px 0 0}
-.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:18px 20px;margin-top:16px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:16px}
-label{display:block;font-weight:600;margin:10px 0 4px} .hint{font-weight:400;color:var(--muted)}
-input[type=text],input[type=password],select{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:6px;
-background:var(--bg);color:var(--text);font-size:14px}
-input[type=file]{width:100%;font-size:13px}
-button{background:#1f6feb;color:#fff;border:0;border-radius:6px;padding:9px 16px;font-size:14px;
-font-weight:600;cursor:pointer;margin-top:14px} button.link{background:none;color:var(--accent);padding:0;margin:0;
-font-weight:400} button.danger{background:#b42324}
+html{background:var(--bg)}
+body{margin:0;min-height:100vh;color:var(--text);font:15px/1.5 "Segoe UI",system-ui,sans-serif;
+background:radial-gradient(1100px 520px at 78% -8%,rgba(53,224,255,.17),transparent 65%),
+radial-gradient(900px 600px at 0% 100%,rgba(184,140,255,.13),transparent 60%),
+repeating-linear-gradient(0deg,rgba(53,224,255,.05) 0 1px,transparent 1px 44px),
+repeating-linear-gradient(90deg,rgba(53,224,255,.05) 0 1px,transparent 1px 44px),var(--bg)}
+.wrap{max-width:1180px;margin:0 auto;padding:22px}
+header{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap;
+border-bottom:1px solid var(--line);padding-bottom:14px}
+.brand{display:flex;gap:14px;align-items:center} .brand svg{width:54px;height:54px;flex:none}
+h1{font:600 25px/1.1 var(--hud);letter-spacing:.16em;margin:0;text-transform:uppercase;color:#f2fcff;
+text-shadow:0 0 18px rgba(53,224,255,.55)}
+h2{font:600 16px/1.3 var(--hud);letter-spacing:.09em;margin:0 0 6px;text-transform:uppercase;color:var(--cy)}
+.sub{color:var(--muted);margin:4px 0 0;font-size:14px}
+.card{position:relative;background:var(--panel);border:1px solid var(--line);padding:18px 20px;margin-top:18px;
+clip-path:polygon(14px 0,100% 0,100% calc(100% - 14px),calc(100% - 14px) 100%,0 100%,0 14px)}
+.card:before{content:"";position:absolute;left:0;right:0;top:0;height:2px;
+background:linear-gradient(90deg,transparent 14px,var(--cy) 14px,transparent 60%);opacity:.85}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:18px}
+label{display:block;font-weight:600;margin:12px 0 4px;color:#c3e9f7} .hint{font-weight:400;color:var(--muted)}
+input[type=text],input[type=password],select{width:100%;padding:9px 11px;border:1px solid var(--line);background:#06131f;
+color:var(--text);font:14px var(--mono)} input::placeholder{color:#6d92a5}
+input:focus-visible,button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--cy);outline-offset:2px}
+input[type=file]{width:100%;font-size:13px;color:var(--muted)}
+input[type=file]::file-selector-button{background:#0b2a40;color:var(--cy);border:1px solid var(--cy);padding:7px 12px;
+margin-right:10px;font:600 13px var(--hud);cursor:pointer}
+button{background:linear-gradient(90deg,#0fb3d6,#35e0ff);color:#02131c;border:0;padding:11px 20px;
+font:700 14px var(--hud);letter-spacing:.08em;text-transform:uppercase;cursor:pointer;margin-top:16px;
+clip-path:polygon(9px 0,100% 0,100% calc(100% - 9px),calc(100% - 9px) 100%,0 100%,0 9px)}
+button:hover{filter:brightness(1.15)}
+button.link{background:none;color:var(--cy);padding:4px;margin:0;font-weight:600;clip-path:none}
+button.danger{background:#3a0f18;color:#ffb3bb;border:1px solid var(--bad);clip-path:none}
 .row{display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end} .row>div{flex:1;min-width:180px}
 .mid{display:flex;align-items:center;gap:8px;margin:3px 0} .mid span{color:var(--muted);min-width:14px}
 .dl a{white-space:nowrap}
-@media (max-width:900px){.grid{grid-template-columns:1fr}}
-h2.part{font-size:19px;margin:28px 0 -4px}
-table{border-collapse:collapse;width:100%;font-size:13px;margin-top:8px}
-th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
-th{color:var(--muted);font-weight:600}
-pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:12px;overflow:auto;font-size:12.5px;
-line-height:1.4;max-height:75vh;white-space:pre}
-.msg{padding:10px 12px;border-radius:6px;border:1px solid var(--line);margin-top:12px}
-.msg.bad{border-color:var(--bad);color:var(--bad)} .ok{color:var(--good)} .bad{color:var(--bad)}
-.warn{color:var(--warn)} a{color:var(--accent)} code{font-size:12.5px}
-.inline{display:inline}
-.picks{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:14px}
-.pick{border:1px solid var(--line);border-radius:8px;padding:4px 14px 14px} .pick p{margin:0 0 8px;font-size:13px}
-@media (max-width:700px){.picks{grid-template-columns:1fr}}
-details{margin-top:10px} summary{cursor:pointer;color:var(--accent)}
-nav{display:flex;gap:4px;margin-top:16px;border-bottom:1px solid var(--line)}
-nav a{padding:8px 14px;text-decoration:none;color:var(--muted);font-weight:600;border-bottom:2px solid transparent;margin-bottom:-1px}
-nav a.on{color:var(--text);border-bottom-color:var(--accent)}
+table{border-collapse:collapse;width:100%;font-size:14px;margin-top:8px}
+th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}
+th{color:var(--muted);font:600 13px var(--hud);letter-spacing:.06em}
+pre{background:#030912;border:1px solid var(--line);padding:12px;overflow:auto;font:12.5px/1.45 var(--mono);
+color:#bfe6f2;max-height:75vh;white-space:pre;margin:10px 0 0}
+.msg{padding:11px 13px;border:1px solid var(--line);margin-top:14px}
+.msg.bad{border-color:var(--bad);color:#ffb3bb;background:rgba(255,92,108,.1)}
+.ok{color:var(--good)} .bad{color:var(--bad)} .warn{color:var(--warn)} .na{color:var(--muted)}
+a{color:var(--cy)} code{font-family:var(--mono)} .inline{display:inline}
+nav{display:flex;gap:6px;flex-wrap:wrap;margin-top:16px;border-bottom:1px solid var(--line)}
+nav a{padding:10px 20px;text-decoration:none;font:600 15px var(--hud);letter-spacing:.09em;text-transform:uppercase;color:var(--muted);
+border:1px solid transparent;border-bottom:3px solid transparent;margin-bottom:-1px}
+nav a:hover{color:var(--text)} nav a.on{color:var(--cy);background:rgba(53,224,255,.1);border-color:var(--line);border-bottom-color:var(--cy)}
+.picks{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:16px}
+.pick{border:1px solid var(--line);border-left:3px solid var(--cy);background:rgba(3,12,22,.55);padding:4px 16px 14px;min-width:0}
+.pick label{font:600 15px var(--hud);letter-spacing:.06em;text-transform:uppercase;color:var(--text)} .pick p{margin:0 0 9px;font-size:13px}
+.opts{border:0;background:none} .opts summary{padding:6px 0;color:var(--cy)}
+@media (max-width:760px){.picks{grid-template-columns:1fr}}
+/* the two log reports, in this page's colours */
+.logs .vl{--tx:var(--text);--mu:var(--muted);--ln:var(--line);--cd:var(--panel);--bg2:#030912;--bd:var(--bad);--wn:var(--warn);--gd:var(--good);
+--c1:#35a8ff;--c2:#ff9a3d;--c3:#b88cff;font-size:15px}
+.grey .vl{--bg2:#f7f8f9;--c1:#1f6fd1;--c2:#c2560c;--c3:#7447c4}
+.logs .vl .c{border-radius:0;padding:18px 20px;margin-top:18px;
+clip-path:polygon(14px 0,100% 0,100% calc(100% - 14px),calc(100% - 14px) 100%,0 100%,0 14px)}
+.logs .vl .head{font:600 25px/1.3 var(--hud);color:var(--text)} .logs .vl .hop,.logs .vl .smp>div,.logs .vl .ln{border-radius:0}
+.logs .vl .tiles b{font-family:var(--hud)} .logs .vl table{font-size:13.5px} .logs .vl h3{font:600 17px/1.35 var(--hud);color:var(--text)}
+h2.part{font-size:19px;margin:28px 0 -6px}
+/* summary */
+.sum{--c:var(--cy);border-color:var(--c);box-shadow:inset 0 0 60px -20px var(--c)} .sum:before{background:linear-gradient(
+90deg,transparent 14px,var(--c) 14px,transparent 80%)}
+.sum.problem{--c:var(--bad)} .sum.warning{--c:var(--warn)} .sum.ok{--c:var(--good);color:var(--text)}
+.state{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font:700 22px/1.2 var(--hud);letter-spacing:.12em;color:var(--c)}
+.state i{width:14px;height:14px;border-radius:50%;background:var(--c);box-shadow:0 0 16px 3px var(--c);flex:none}
+.state small{font:400 14px "Segoe UI",system-ui,sans-serif;letter-spacing:0;color:var(--muted);margin-left:auto}
+.lead{font:600 25px/1.3 var(--hud);margin:16px 0 6px;color:#fff;overflow-wrap:anywhere} .lead b{color:var(--c)}
+.facts{display:grid;grid-template-columns:120px 1fr;gap:7px 14px;margin:12px 0 0;font-size:16px}
+.facts dt{color:var(--muted);font:600 14px/1.7 var(--hud);letter-spacing:.05em} .facts dd{margin:0;overflow-wrap:anywhere}
+.map{width:100%;height:auto;display:block;margin:14px 0 2px}
+.map .flow{stroke-dasharray:5 15;animation:flow 1.1s linear infinite}
+.map .hit{animation:hit 1.5s ease-in-out infinite}
+@keyframes flow{to{stroke-dashoffset:-20}} @keyframes hit{50%{opacity:.35}}
+.more{border-left:3px solid var(--c);padding:2px 0 2px 14px;margin-top:16px} .more .lead{font-size:18px;margin:0}
+.more .facts{font-size:14.5px;margin-top:6px} .more.problem{--c:var(--bad)} .more.warning{--c:var(--warn)}
+.health{display:grid;grid-template-columns:repeat(7,1fr);gap:8px;margin-top:20px}
+.cell{border:1px solid var(--line);border-top:3px solid var(--c);background:rgba(3,12,22,.7);padding:9px 10px;--c:var(--muted)}
+.cell.ok{--c:var(--good)} .cell.warn{--c:var(--warn)} .cell.fail{--c:var(--bad)}
+.cell b{display:block;font:600 14px var(--hud);color:#e7f9ff} .cell em{font:700 14px var(--hud);font-style:normal;color:var(--c)}
+.cell span{display:block;color:var(--muted);font-size:12.5px;line-height:1.35}
+details{border:1px solid var(--line);background:rgba(3,12,22,.6);margin-top:9px} details pre{margin:0;border-width:1px 0 0}
+summary{cursor:pointer;padding:11px 14px;font:600 14.5px var(--hud);color:#c9f1ff} summary:hover{background:rgba(53,224,255,.08)}
+.filter{margin:12px 0 0;border:0;background:none} .filter summary{padding:4px 0;color:var(--cy)}
+.scan{height:4px;margin-top:14px;background:linear-gradient(90deg,transparent,var(--cy),transparent) no-repeat;
+background-size:35% 100%;animation:scan 1.8s ease-in-out infinite alternate}
+@keyframes scan{from{background-position:0 0}to{background-position:100% 0}}
+.notice{display:flex;gap:14px;align-items:center;margin-top:16px;padding:11px 18px;
+background:#d5dade;color:#12181e;font-size:16px;line-height:1.4;box-shadow:0 0 22px -6px #d5dade}
+.notice svg{width:34px;height:34px;flex:none} .notice b{display:block;font:700 17px/1.3 var(--hud);letter-spacing:.08em;
+text-transform:uppercase} .notice span{display:block;font-weight:600}
+/* page sections: dark blue at the top, light grey in the middle, neon green at the bottom */
+.zone{padding:8px 0 30px;background:var(--g);box-shadow:0 0 0 100vmax var(--g);clip-path:inset(0 -100vmax)}
+.wrap:has(.zone){padding-bottom:0} .zone .card{color:var(--text)}
+.grey{margin-top:26px;--g:#c3c9cf;--panel:#e9ecef;--line:#a3adb6;--muted:#47535e;--text:#17202a;--cy:#005a78;--good:#00623a;
+--bad:#a81c2c;--warn:#7a4a00}
+.grey details{background:#f7f8f9} .grey pre{background:#fff;color:#17202a} .grey summary{color:#17202a}
+.grey summary:hover{background:#dde3e8}
+.neon{--n:#39ff14;--g:#041208;--line:#1f8f1a;--panel:#06190a;--muted:#b5dcb1;--cy:#7dff66;--text:#eaffe6;
+clip-path:inset(0 -100vmax -100vmax);border-top:2px solid var(--n)}
+.neon .card{border:1.5px solid var(--n);box-shadow:inset 0 0 60px -14px var(--n)}
+.neon .card:before{background:linear-gradient(90deg,transparent 14px,var(--n) 14px)}
+.neon h2{text-shadow:0 0 14px var(--n)}
+@media (max-width:900px){.grid{grid-template-columns:1fr}.health{grid-template-columns:repeat(2,1fr)}.wrap{padding:14px}.notice{font-size:15px}
+.facts{grid-template-columns:1fr;gap:0} .facts dd{margin-bottom:8px} h1{font-size:19px;letter-spacing:.1em} .lead{font-size:21px}}
+@media (max-width:600px){.map{display:none}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}}
 """
+
+LOGO = ('<svg viewBox="0 0 64 64" fill="none" aria-hidden="true"><circle cx="32" cy="32" r="29" stroke="#17405c" '
+        'stroke-width="2"/><path d="M32 3a29 29 0 0 1 29 29M32 61A29 29 0 0 1 3 32" stroke="#35e0ff" stroke-width="2.5"/>'
+        '<path d="M19 40h26a8 8 0 0 0 1-16 12 12 0 0 0-23-3 9.500 9.500 0 0 0-4 19z" stroke="#d9f4ff" stroke-width="2.500"/>'
+        '<path d="M20 32h7l3-6 4 11 3-5h7" stroke="#35e0ff" stroke-width="2.500"/></svg>')
 
 
 def page(title, body, refresh=None):
@@ -851,8 +961,8 @@ def page(title, body, refresh=None):
 
 
 def header_html(sess, tab=""):
-    out = ['<header><div><h1>Meghdoot</h1><p class="sub">Packet capture and log analysis for Avi. '
-           'Everything is deleted %s after upload.</p></div>' % mins(CFG["retention"])]
+    out = ['<header><div class="brand">%s<div><h1>Meghdoot</h1><p class="sub">Packet capture and log analyzer. Everything is '
+           'deleted %s after upload.</p></div></div>' % (LOGO, mins(CFG["retention"]))]
     if sess:
         out.append('<form class="inline" method="post" action="/logout"><input type="hidden" name="csrf" value="%s">'
                    '<button class="link" type="submit">Log out</button></form>' % h(sess["csrf"]))
@@ -860,7 +970,106 @@ def header_html(sess, tab=""):
     if sess:
         out.append('<nav>%s</nav>' % "".join('<a href="%s"%s>%s</a>' % (u, ' class="on" aria-current="page"' if k == tab else "", t)
                                              for k, u, t in (("pcap", "/", "Packet captures"), ("vslog", "/logs", "Log Analyzer"))))
+    out.append('<div class="notice" role="note"><svg viewBox="0 0 34 34" aria-hidden="true"><path d="M17 3 32 30H2z" '
+               'fill="#12181e"/><path d="M17 12v9M17 25v1" stroke="#d5dade" stroke-width="3.4" stroke-linecap="round"/></svg>'
+               '<div><b>%s</b><span>%s</span></div></div>' % tuple(h(x) for x in NOTICE))
     return "".join(out)
+
+
+def flow_map(p, level):
+    """Client - network - server drawing, with the part at fault marked."""
+    red = {"problem": "#ff5c6c", "warning": "#ffc24a"}.get(level, "#3dffa8")
+    side = p.get("side") if level in ("problem", "warning") else ""
+    short = lambda s: s if len(s) <= 24 else s[:21] + "..."
+    port = " : %s" % p["port"] if p.get("port") else ""
+    out = ['<svg class="map" viewBox="0 0 1000 192" role="img" aria-label="%s">' % h(
+        "Client %s, network, server %s. %s" % (p.get("client"), p.get("server"),
+                                              "Problem at the %s." % side if side else "No problem marked."))]
+    line = red if side == "network" else "#35e0ff"
+    for a, b in ((205, 432), (568, 795)):
+        out.append('<path d="M%d 72H%d" stroke="#17405c" stroke-width="6"/><path class="flow" d="M%d 72H%d" stroke="%s" '
+                   'stroke-width="4"/>' % (a, b, a, b, line))
+    for key, x, name, text in (("client", 125, "CLIENT", short(p.get("client") or "-")), ("network", 500, "NETWORK", ""),
+                               ("server", 875, "SERVER", short((p.get("server") or "-") + port))):
+        c = red if key == side else "#35e0ff"
+        shape = "M%d 22h70l25 50-25 50h-70l-25-50z" % (x - 35)
+        out.append('<path d="%s" fill="%s" fill-opacity="%s" stroke="%s" stroke-width="%s"/>' % (
+            shape, c, ".22" if key == side else ".06", c, 3 if key == side else 1.5))
+        if key == side:
+            out.append('<path class="hit" d="M%d 8h86l33 64-33 64h-86l-33-64z" fill="none" stroke="%s" stroke-width="2"/>'
+                       % (x - 43, c))
+            out.append('<path d="M%d 50v26M%d 86v5" stroke="%s" stroke-width="7" stroke-linecap="round"/>' % (x, x, c))
+        else:
+            out.append('<path d="M%d 72l11 12 21-25" fill="none" stroke="%s" stroke-width="5" stroke-linecap="round"/>'
+                       % (x - 16, "#3dffa8"))
+        out.append('<text x="%d" y="%d" text-anchor="middle" fill="%s" font-size="17" font-weight="600" '
+                   'font-family="Bahnschrift,Segoe UI,sans-serif">%s</text>' % (x, 164, c if key == side else "#8db4c8", name))
+        if text:
+            out.append('<text x="%d" y="186" text-anchor="middle" fill="#e7f9ff" font-size="17" '
+                       'font-family="Consolas,monospace">%s</text>' % (x, h(text)))
+    return "".join(out) + "</svg>"
+
+
+def facts_html(p):
+    rows = [("Why", p.get("why")), ("Affected", p.get("impact")), ("When", p.get("when")), ("Check next", p.get("next"))]
+    rows += [("Also seen", a) for a in p.get("also") or []]
+    out = '<dl class="facts">%s</dl>' % "".join("<dt>%s</dt><dd>%s</dd>" % (h(k), h(v)) for k, v in rows if v)
+    if p.get("filter"):
+        out += '<details class="filter"><summary>Wireshark filter</summary><pre>%s</pre></details>' % h(p["filter"])
+    return out
+
+
+def lead_html(p):
+    text, ip = p.get("headline", ""), p.get("ip", "")
+    if ip and text.startswith(ip):
+        return '<p class="lead"><b>%s</b>%s</p>' % (h(ip), h(text[len(ip):]))
+    return '<p class="lead">%s</p>' % h(text)
+
+
+def summary_html(d):
+    level = d.get("level") if d.get("level") in ("problem", "warning", "ok") else "nodata"
+    probs = d.get("problems") or []
+    out = ['<section class="card sum %s"><div class="state"><i></i>%s<small>%s packets, %s connection%s</small></div>' % (
+        level, h(d.get("status")), format(int(d.get("packets") or 0), ","), format(int(d.get("connections") or 0), ","),
+        "" if d.get("connections") == 1 else "s")]
+    pair = (d.get("pair") or []) + ["", "", ""]
+    if probs:
+        out += [lead_html(probs[0]), flow_map(probs[0], level), facts_html(probs[0])]
+    else:
+        out.append('<p class="lead" style="font-size:19px">%s</p>' % h(d.get("explain")))
+        if level == "ok":
+            out.append(flow_map({"client": pair[0], "server": pair[1], "port": pair[2]}, level))
+    if len(probs) > 1:
+        out.append('<h2 style="margin-top:24px">Also found</h2>')
+        for p in probs[1:]:
+            out.append('<div class="more %s">%s%s</div>' % ("problem" if p.get("level") == "problem" else "warning",
+                                                           lead_html(p), facts_html(p)))
+    if d.get("more"):
+        out.append('<p class="sub">%d more under Findings below.</p>' % int(d["more"]))
+    words = {"ok": "OK", "warn": "ATTENTION", "fail": "PROBLEM", "na": "NOT SEEN"}
+    if level != "nodata":
+        out.append('<div class="health">%s</div>' % "".join(
+            '<div class="cell %s"><b>%s</b><em>%s</em><span>%s</span></div>' % (
+                c["state"] if c["state"] in words else "na", h(c["name"]), words.get(c["state"], "-"), h(c["detail"]))
+            for c in d.get("checks") or []))
+    if d.get("minor"):
+        out.append('<details style="margin-top:16px"><summary>Minor notes (%d)</summary><pre style="white-space:pre-wrap">%s'
+                   '</pre></details>' % (len(d["minor"]), h("\n\n".join(d["minor"]))))
+    out.append("</section>")
+    return "".join(out)
+
+
+def report_sections(text):
+    """report.txt split at its headings: [(heading, lines)]. The summary is left out: it is shown at the top."""
+    out, name, buf = [], "Report header", []
+    for line in text.split("\n"):
+        if re.match(r"^[A-Z][A-Z-]{2,}[A-Z ,-]*(\(.*\))?", line) and not line.startswith(("MEGHDOOT", "NOTE:")):
+            out.append((name, buf))
+            name, buf = line, []
+        else:
+            buf.append(line)
+    out.append((name, buf))
+    return [(n, "\n".join(b).strip("\n")) for n, b in out if not n.startswith("SUMMARY") and "".join(b).strip()]
 
 
 def login_page(msg=""):
@@ -888,7 +1097,7 @@ def mine_html(owner):
     for j in mine:
         left = max(0, int((j["created"] + CFG["retention"] * 60 - now()) // 60))
         rows.append('<tr><td><a href="/job/%s">%s</a></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>' % (
-            h(j["id"]), h(stamp(j["created"])), {"trace": "Trace", "vslog": "Logs"}.get(j["mode"], "Capture"),
+            h(j["id"]), h(stamp(j["created"])), {"trace": "Trace", "vslog": "Logs"}.get(j["mode"], "Analysis"),
             h(", ".join(f["name"] for f in j["files"])[:200]), status_html(j), mins(left)))
     return ('<div class="card"><h2>Your analyses</h2><p class="sub">Started from this browser. Send the link '
             'of an analysis to a colleague to share it.</p>%s</div>' % (
@@ -905,7 +1114,7 @@ def select_html(name, options, chosen):
 def logs_page(sess, owner, name, msg="", form=None):
     form = form or {}
     v = lambda k: h(form.get(k, ""))
-    missing = [os.path.basename(CFG[k]) for k in ("log_analyzer", "bundle_analyzer") if not os.path.isfile(CFG[k])]
+    missing = log_tools_missing()
     picks = "".join('<div class="pick"><label for="f_%s">%s</label><p class="sub">%s</p><input type="file" id="f_%s" name="%s" multiple></div>'
                     % (k, h(t), h(where), k, k) for k, t, where in LOG_ROLES)
     card = ('<div class="card"><h2>Log Analyzer</h2><p class="sub">Choose one or more. Files from the same incident, uploaded together, are '
@@ -919,7 +1128,7 @@ def logs_page(sess, owner, name, msg="", form=None):
             '<div><label>Times in</label>%s</div></div>'
             '<p class="sub">Give the incident time if you know it, with some minutes before it. Bundles can cover days; without a time, the most '
             'serious incident in them is described and the others are listed.</p>'
-            '<details%s><summary>More options</summary>'
+            '<details class="opts"%s><summary>More options</summary>'
             '<div class="row"><div><label>VS export logs: time if From and To are blank</label>%s</div>'
             '<div><label>Bundles: only this VS, pool or server <span class="hint">name</span></label>'
             '<input type="text" name="object" value="%s" maxlength="100" placeholder="portal-vs"></div></div>'
@@ -934,11 +1143,13 @@ def logs_page(sess, owner, name, msg="", form=None):
                " open" if any(form.get(k) for k in ("object", "src", "dst", "path", "code")) else "",
                select_html("window", WINDOWS, form.get("window", "30")), v("object"), v("src"), v("dst"), v("path"), v("code")))
     if missing:
-        card = ('<div class="card"><h2>Log Analyzer is not completely installed</h2><p>Put %s in the same folder as '
-                'avi_pcap_web.py on the server. No restart is needed.</p></div>' % h(" and ".join(missing)))
-    body = (header_html(sess, "vslog") + ('<div class="msg bad">%s</div>' % h(msg) if msg else "") + card + mine_html(owner) +
-            '<p class="sub" style="margin-top:14px">Up to %s per analysis. Uploaded logs are deleted as soon as they are analysed, the report '
-            'after %s. Passwords, tokens, cookies and URL query strings are never shown.</p>' % (human(CFG["max_upload"]), mins(CFG["retention"])))
+        how = ("They are not in meghdoot.enc. On the server, build it again with all four scripts: python3 meghdoot.py build"
+               if ANALYZER_SOURCE else "Put %s in the same folder as avi_pcap_web.py on the server. No restart is needed." % " and ".join(missing))
+        card = '<div class="card"><h2>Log Analyzer is not completely installed</h2><p>%s</p></div>' % h(how)
+    body = (header_html(sess, "vslog") + ('<div class="msg bad">%s</div>' % h(msg) if msg else "") + card +
+            '<div class="zone grey">%s</div><div class="zone neon"><p class="sub">Up to %s per analysis. Uploaded logs stay on this server and are '
+            'deleted as soon as they are analysed, the report after %s. Passwords, tokens, cookies and URL query strings are never shown.</p></div>'
+            % (mine_html(owner), human(CFG["max_upload"]), mins(CFG["retention"])))
     return page("Meghdoot - Log Analyzer", body)
 
 
@@ -994,10 +1205,10 @@ def home_page(sess, owner, name, msg="", form=None):
              % (csrf, who, v("src") if form.get("mode") == "trace" else "",
                 v("dst") if form.get("mode") == "trace" else "", v("port") if form.get("mode") == "trace" else ""))
     body = (header_html(sess, "pcap") + ('<div class="msg bad">%s</div>' % h(msg) if msg else "") +
-            '<div class="grid">%s%s</div>%s<p class="sub" style="margin-top:14px">Up to %s per analysis. '
-            'Captures can contain sensitive traffic: they stay on this server and are deleted after %s.</p>'
+            '<div class="grid">%s%s</div><div class="zone grey">%s</div><div class="zone neon"><p class="sub">Up to %s per '
+            'analysis. Captures can contain sensitive traffic: they stay on this server and are deleted after %s.</p></div>'
             % (analyse, trace, mine_html(owner), human(CFG["max_upload"]), mins(CFG["retention"])))
-    return page("Meghdoot - packet captures", body)
+    return page("Meghdoot", body)
 
 
 def status_html(j):
@@ -1013,20 +1224,22 @@ def status_html(j):
 
 
 def report_fragments(rep, kinds):
-    """The findings parts of the two log reports (every log value in them is already escaped)."""
-    found = []
+    """The two log reports (every log value in them is already escaped): (what comes first, the details)."""
+    top, rest, found = [], [], []
     for name, title in (("bundle_report.html", "Tech support and debug logs"), ("report.html", "VS export logs")):
         try:
             with open(os.path.join(rep, name), encoding="utf-8") as fh:
                 text = fh.read(REPORT_SHOW_LIMIT * 2)
         except OSError:
             continue
-        a, b = text.find("<!--FRAGMENT-->"), text.rfind("<!--/FRAGMENT-->")
-        if 0 <= a < b:
-            found.append((title, text[a + 15:b]))
-    if len(found) < 2:
-        return "".join(t for _, t in found)
-    return "".join('<h2 class="part">%s</h2>%s' % (h(a), t) for a, t in found)
+        a, c, b = text.find("<!--FRAGMENT-->"), text.find("<!--DETAILS-->"), text.rfind("<!--/FRAGMENT-->")
+        if 0 <= a < c < b:
+            found.append((title, text[a + 15:c] + "</div>", '<div class="vl">' + text[c + 14:b]))
+    for title, first, more in found:
+        head = '<h2 class="part">%s</h2>' % h(title) if len(found) > 1 else ""
+        top.append(head + first)
+        rest.append(head + more)
+    return "".join(top), "".join(rest)
 
 
 def job_page(sess, job):
@@ -1039,8 +1252,7 @@ def job_page(sess, job):
     words = {"src": "source", "dst": "destination", "port": "port", "flow": "conversation"}
     if logs:
         words = {"src": "client", "dst": "server", "path": "path", "code": "code", "from": "from", "to": "to", "object": "name"}
-    params = "; ".join("%s %s" % (words[k], p[k].replace(",", ", ")) for k in ("from", "to", "src", "dst", "port", "flow",
-                                                                               "path", "code", "object")
+    params = "; ".join("%s %s" % (words[k], p[k].replace(",", ", ")) for k in ("from", "to", "src", "dst", "port", "flow", "path", "code", "object")
                        if p.get(k) and k in words) or ("all entries" if logs else "all traffic")
     kinds = set(f["role"] for f in job["files"])
     if "logs" in kinds and not (p.get("from") or p.get("to")):
@@ -1050,9 +1262,25 @@ def job_page(sess, job):
     roles.update((k, t) for k, t, _ in LOG_ROLES)
     files = "".join("<tr><td>%s</td><td>%s</td><td>%s</td></tr>" % (h(roles[f["role"]]), h(f["name"]), human(f["size"]))
                     for f in job["files"])
+    summary = None
+    try:
+        with open(os.path.join(rep, "summary.json"), encoding="utf-8") as fh:
+            summary = json.load(fh) if job["status"] == "done" and not logs else None
+    except (OSError, ValueError):
+        pass
+    fragment, details = report_fragments(rep, kinds) if logs and job["status"] == "done" else ("", "")
     out = [header_html(sess, "vslog" if logs else "pcap"),
-           '<p class="sub"><a href="%s">&larr; New analysis</a></p>' % ("/logs" if logs else "/"),
-           '<div class="card"><h2>%s - %s</h2>' % ({"trace": "End-to-end trace", "vslog": "Log analysis"}.get(job["mode"], "Analysis"),
+           '<p class="sub"><a href="%s">&larr; New analysis</a></p>' % ("/logs" if logs else "/")]
+    if fragment:
+        if job.get("message"):
+            out.append('<div class="card"><h2 class="bad">One part could not be analysed</h2><pre>%s</pre></div>' % h(job["message"]))
+        out.append('<div class="logs">%s</div><div class="zone grey logs">%s</div>' % (fragment, details))
+    if summary:
+        try:
+            out.append(summary_html(summary))
+        except (KeyError, TypeError, ValueError):
+            summary = None
+    info = ['<div class="card"><h2>%s - %s</h2>' % ({"trace": "End-to-end trace", "vslog": "Log analysis"}.get(job["mode"], "Analysis"),
                                                   status_html(job)),
            '<p class="sub">Uploaded %s by %s%s. Filter: %s. Deleted automatically in %s.</p>'
            % (h(stamp(job["created"])), h(job.get("name")), (" (%s)" % h(job["ticket"])) if job.get("ticket") else "",
@@ -1060,6 +1288,8 @@ def job_page(sess, job):
            '<table><tr><th>%s</th><th>File</th><th>Size</th></tr>%s</table>' % ("Type" if logs else "Capture point", files),
            '<form class="inline" method="post" action="/job/%s/delete"><input type="hidden" name="csrf" value="%s">'
            '<button class="danger" type="submit">Delete now</button></form></div>' % (h(jid), h(sess["csrf"]))]
+    if not summary and not fragment:
+        out += info
     refresh = None
     if job["status"] in ("queued", "running"):
         refresh = 2 if logs else 5
@@ -1067,34 +1297,41 @@ def job_page(sess, job):
             "Waiting for the analysis before it to finish." if job["status"] == "queued" else
             "The analyzer is reading the logs. Large bundles take several minutes." if logs else
             "The analyzer is reading the captures. Large captures take a few minutes."))
+        if job["status"] == "running":
+            out[-1] = out[-1].replace("</p></div>", '</p><div class="scan"></div></div>')
     else:
         if job["status"] == "failed":
             out.append('<div class="card"><h2 class="bad">The analysis did not finish</h2><pre>%s</pre></div>'
                        % h(job.get("message") or "no details"))
-        if job["status"] == "done" and job.get("message") and logs:
-            out.append('<div class="card"><h2 class="bad">One part could not be analysed</h2><pre>%s</pre></div>' % h(job["message"]))
-        fragment = report_fragments(rep, kinds) if logs else ""
         downloads = []
         if os.path.isdir(rep):
-            for name in sorted(n for n in os.listdir(rep) if n != "summary.json"):
+            for name in sorted(x for x in os.listdir(rep) if x != "summary.json"):
                 downloads.append('<a href="/job/%s/file/%s">%s</a> <span class="hint">(%s)</span>' % (
                     h(jid), h(name), h(name), human(os.path.getsize(os.path.join(rep, name)))))
         if os.path.exists(os.path.join(d, "report.zip")):
             downloads.append('<a href="/job/%s/zip">everything as a zip</a>' % h(jid))
         if os.path.exists(os.path.join(d, "analyzer_output.txt")):
             downloads.append('<a href="/job/%s/file/analyzer_output.txt">analyzer screen output</a>' % h(jid))
-        if downloads:
-            card = '<div class="card"><h2>Download</h2><p class="dl">%s</p></div>' % " &middot; ".join(downloads)
-            out += [fragment, card] if fragment else [card]
         rp = os.path.join(rep, "report.txt")
         if os.path.exists(rp) and not fragment:
             with open(rp, "rb") as fh:
                 data = fh.read(REPORT_SHOW_LIMIT + 1)
-            more = len(data) > REPORT_SHOW_LIMIT
-            out.append('<div class="card"><h2>Report</h2>%s<pre>%s</pre></div>' % (
-                '<p class="sub">Long report: the first %s are shown; download report.txt for all of it.</p>'
-                % human(REPORT_SHOW_LIMIT) if more else "",
-                h(data[:REPORT_SHOW_LIMIT].decode("utf-8", "replace"))))
+            text = data[:REPORT_SHOW_LIMIT].decode("utf-8", "replace")
+            note = ('<p class="sub">Long report: the first %s are shown; download report.txt for all of it.</p>'
+                    % human(REPORT_SHOW_LIMIT)) if len(data) > REPORT_SHOW_LIMIT else ""
+            if summary:
+                parts = "".join('<details><summary>%s</summary><pre>%s</pre></details>' % (h(n), h(b))
+                                for n, b in report_sections(text))
+                out.append('<div class="zone grey"><div class="card"><h2>Full report</h2><p class="sub">The data behind the summary. Open a '
+                           'section to review it.</p>%s%s</div></div>' % (note, parts))
+            else:
+                out.append('<div class="card"><h2>Report</h2>%s<pre>%s</pre></div>' % (note, h(text)))
+        if summary or fragment:
+            out.append('<div class="zone neon">')
+        if downloads:
+            out.append('<div class="card"><h2>Download</h2><p class="dl">%s</p></div>' % " &middot; ".join(downloads))
+        if summary or fragment:
+            out += info + ["</div>"]
     return page("Meghdoot - analysis %s" % jid[:8], "".join(out), refresh)
 
 
@@ -1220,7 +1457,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if m.group(2) is None:
             return self.send(200, job_page(sess, job))
         if m.group(2) == "/zip":
-            return self.send_file(os.path.join(d, "report.zip"), "capture_report_%s.zip" % job["id"][:8], sess)
+            return self.send_file(os.path.join(d, "report.zip"), "%s_report_%s.zip" % ("log" if job["mode"] == "vslog" else "capture", job["id"][:8]), sess)
         name = urllib.parse.unquote(m.group(3))
         if not FILE_NAME.match(name):
             return self.send(404, message_page(sess, "Not found", "No such file."))
@@ -1419,9 +1656,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if mode == "vslog":
                 if not have:
                     raise UploadError("choose at least one file")
-                for k, need in (("log_analyzer", True), ("bundle_analyzer", have & set(BUNDLES))):
-                    if need and not os.path.isfile(CFG[k]):
-                        raise UploadError("%s is not on the server" % os.path.basename(CFG[k]))
+                lost = log_tools_missing(("vslog", "techsupport") if have & set(BUNDLES) else ("vslog",))
+                if lost:
+                    raise UploadError("%s is not on the server" % " and ".join(lost))
             if mode == "analyse" and "captures" not in have:
                 raise UploadError("choose at least one capture file")
             if mode == "trace":
@@ -1505,21 +1742,18 @@ def main():
         sys.exit("--job-timeout-minutes must be between 1 and 1440.")
     os.umask(0o077)
     CFG.update({"data_dir": os.path.abspath(args.data_dir), "analyzer": os.path.abspath(args.analyzer),
-                "log_analyzer": os.path.abspath(args.log_analyzer),
-                "bundle_analyzer": os.path.abspath(args.bundle_analyzer),
+                "log_analyzer": os.path.abspath(args.log_analyzer), "bundle_analyzer": os.path.abspath(args.bundle_analyzer),
                 "cert": args.cert, "key": args.key, "retention": args.retention_minutes,
                 "max_upload": args.max_upload_mb * 1024 * 1024, "job_timeout": args.job_timeout_minutes})
     os.makedirs(CFG["data_dir"], mode=0o700, exist_ok=True)
     if args.set_password:
         set_password()
         return
-    if not os.path.isfile(CFG["analyzer"]):
+    if not ANALYZER_SOURCE and not os.path.isfile(CFG["analyzer"]):
         sys.exit("avi_pcap_analyzer.py not found at %s (put it next to this file or use --analyzer)." % CFG["analyzer"])
     if not load_password():
-        sys.exit("No team password yet. Set it first:  python3 %s --set-password" % os.path.basename(__file__))
-    for k in ("log_analyzer", "bundle_analyzer"):
-        if not os.path.isfile(CFG[k]):
-            print("Note: %s is missing, so the Log Analyzer page is off until it is there." % CFG[k])
+        sys.exit("No team password yet. Set it first:  python3 %s" % (
+            "meghdoot.py team-password" if ANALYZER_SOURCE else os.path.basename(__file__) + " --set-password"))
     cert, key = ensure_cert()
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     if hasattr(ssl, "TLSVersion"):
@@ -1547,7 +1781,8 @@ def main():
     print("Meghdoot web page: https://%s:%d" % (host, args.port))
     print("Data folder: %s   (uploads deleted after %s; audit.log is kept)"
           % (CFG["data_dir"], mins(args.retention_minutes)))
-    print("Stop with Ctrl+C.")
+    if not ANALYZER_SOURCE:
+        print("Stop with Ctrl+C.")
     signal.signal(signal.SIGTERM, on_stop_signal)
     try:
         srv.serve_forever()

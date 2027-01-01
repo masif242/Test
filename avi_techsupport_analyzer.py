@@ -1474,7 +1474,7 @@ CSS = """
 .vl .tl td:first-child{white-space:nowrap}.vl .tl td:nth-child(3){min-width:130px}.vl .ln{font-family:ui-monospace,Consolas,monospace;font-size:12px;background:var(--bg2);border-radius:6px;
 padding:8px 10px;margin:6px 0;overflow-wrap:anywhere}.vl .ln span{display:block;color:var(--mu);font-family:system-ui,sans-serif}
 .vl .d{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:8px;background:var(--mu)}
-.vl .d.b{background:var(--bd)}.vl .d.w{background:var(--c2)}.vl .d.g{background:var(--c3)}.vl .d.u{background:var(--c1)}
+.vl .d.b{background:var(--bd)}.vl .d.w{background:var(--c2)}.vl .d.g{background:var(--gd)}.vl .d.u{background:var(--c1)}
 .vl .any{overflow-wrap:anywhere}
 """
 
@@ -1501,6 +1501,7 @@ def render_fragment(R, args):
               "Times in " + e(args.zone_label), vl.table(("Time", "What", "On", "Log line"), [
                   (e(args.fmt(r["first"], True)) + ("~" if r["near"] else ""), dot(r["key"]) + e(title_of(r["key"])) + (" &times;%d" % r["n"] if r["n"] > 1 else ""),
                    '<span class="any">%s</span>' % (e(vl.join_some(r["objs"], 3)) or "-"), '<span class="any">%s</span>' % e(r["text"][:240])) for r in R.timeline])))
+    w("<!--DETAILS-->")
     if not R.findings:
         w('<div class="c"><h2>Findings</h2><p>None of the known failure patterns is in these logs.</p></div>')
     for i, f in enumerate(R.findings, 1):
